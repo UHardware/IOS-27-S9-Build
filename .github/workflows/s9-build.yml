@@ -1,0 +1,213 @@
+# Buduje na serwerach GitHuba (Xcode 16.4, Apple silicon) to, czego Ventura nie zbuduje.
+# Uruchomienie: zakladka Actions -> "S9 iOS 27 build" -> Run workflow.
+# W artefakcie nie ma zadnych plikow Apple z obrazu iPhone'a: tylko kod zbudowany ze zrodel i bootstrap Procursus.
+name: S9 iOS 27 build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      SCION_COMMIT: 00d42ed413d2683aa591f801abf581af106f48d6
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Zwolnij miejsce na dysku
+        run: |
+          keep=$(cd /Applications/Xcode_16.4.app && pwd -P)
+          sudo xcode-select -s "$keep/Contents/Developer"
+          for x in /Applications/Xcode*.app; do
+            [ "$(cd "$x" && pwd -P)" = "$keep" ] || sudo rm -rf "$x"
+          done
+          sudo rm -rf /Users/runner/Library/Android /Library/Developer/CoreSimulator/Images || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Scion-Project/scion-kernel
+          ref: ${{ env.SCION_COMMIT }}
+          path: scion
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Narzedzia
+        run: |
+          brew update
+          brew install gum xcodes cmake ninja jq bison flex llvm pkg-config zstd
+          case $(/opt/homebrew/opt/llvm/bin/llvm-config --version) in
+            23.*) ;;
+            *) brew install llvm@23; ln -sfn "$(brew --prefix llvm@23)" /opt/homebrew/opt/llvm ;;
+          esac
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" -q install numpy ziglang meson mako pyyaml packaging
+          echo "PY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: s9tool (x86_64, macOS 13)
+        run: |
+          git init -q ipsw && cd ipsw
+          git fetch -q --depth 1 https://github.com/blacktop/ipsw ab0a547e4efc722ec57eff055acf183dc29a1a9f
+          git checkout -q FETCH_HEAD
+          mkdir cmd/s9tool
+          cat > cmd/s9tool/main.go <<'GOEOF'
+          // s9tool: the two things the S9 scripts need from tools that do not run on Ventura.
+          // Installed under two names (the name it is started as picks the behaviour):
+          //   ipsw fw aea --key FILE.aea            prints base64:<key> (asks Apple's key service)
+          //   ipsw img4 im4p extract IN -o OUT      writes the IM4P payload
+          //   aea decrypt -i IN -o OUT -key-value base64:<key>
+          // Built from blacktop/ipsw (MIT) packages, pinned by the workflow.
+          package main
+
+          import (
+          	"encoding/base64"
+          	"fmt"
+          	"os"
+          	"path/filepath"
+          	"strings"
+
+          	"github.com/blacktop/ipsw/pkg/aea"
+          	"github.com/blacktop/ipsw/pkg/img4"
+          )
+
+          func die(format string, a ...any) {
+          	fmt.Fprintf(os.Stderr, "s9tool: "+format+"\n", a...)
+          	os.Exit(1)
+          }
+
+          func opt(args []string, name string) string {
+          	for i := 0; i+1 < len(args); i++ {
+          		if args[i] == name {
+          			return args[i+1]
+          		}
+          	}
+          	die("missing %s", name)
+          	return ""
+          }
+
+          func key(path string) {
+          	md, err := aea.Info(path)
+          	if err != nil {
+          		die("%v", err)
+          	}
+          	k, err := md.SymmetricKey(nil, "", "", false)
+          	if err != nil {
+          		die("%v", err)
+          	}
+          	fmt.Println("base64:" + base64.StdEncoding.EncodeToString(k))
+          }
+
+          func extract(in, out string) {
+          	p, err := img4.OpenPayload(in)
+          	if err != nil {
+          		die("%v", err)
+          	}
+          	data, err := p.GetData()
+          	if err != nil {
+          		die("%v", err)
+          	}
+          	if err := os.WriteFile(out, data, 0o644); err != nil {
+          		die("%v", err)
+          	}
+          }
+
+          func decrypt(in, out, k string) {
+          	// next to the output, so the rename stays on one disk
+          	tmp, err := os.MkdirTemp(filepath.Dir(out), ".aea-*")
+          	if err != nil {
+          		die("%v", err)
+          	}
+          	defer os.RemoveAll(tmp)
+          	got, err := aea.Decrypt(&aea.DecryptConfig{Input: in, Output: tmp, B64SymKey: strings.TrimPrefix(k, "base64:")})
+          	if err != nil {
+          		os.RemoveAll(tmp)
+          		die("%v", err)
+          	}
+          	if err := os.Rename(got, out); err != nil {
+          		os.RemoveAll(tmp)
+          		die("%v", err)
+          	}
+          }
+
+          func main() {
+          	name, args := filepath.Base(os.Args[0]), os.Args[1:]
+          	line := strings.Join(args, " ")
+          	switch {
+          	case name == "aea" && len(args) > 0 && args[0] == "decrypt":
+          		decrypt(opt(args, "-i"), opt(args, "-o"), opt(args, "-key-value"))
+          	case name == "ipsw" && len(args) == 4 && strings.HasPrefix(line, "fw aea --key "):
+          		key(args[3])
+          	case name == "ipsw" && len(args) == 6 && strings.HasPrefix(line, "img4 im4p extract "):
+          		extract(args[3], opt(args, "-o"))
+          	default:
+          		die("unsupported call: %s %s", name, line)
+          	}
+          }
+          GOEOF
+          export CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CC="clang -arch x86_64" SDKROOT="$(xcrun --show-sdk-path)"
+          export MACOSX_DEPLOYMENT_TARGET=13.0 CGO_CFLAGS="-O2 -mmacosx-version-min=13.0" CGO_LDFLAGS="-mmacosx-version-min=13.0"
+          go build -trimpath -ldflags="-s -w" -o ../s9tool ./cmd/s9tool
+          otool -l ../s9tool | grep -A4 LC_BUILD_VERSION
+
+      - name: Kernel Debug Kit 26.5 (kopia z Dortania/KdkSupportPkg)
+        run: |
+          curl -fsSL --retry 3 -o kdk.dmg https://github.com/dortania/KdkSupportPkg/releases/download/25F71/Kernel_Debug_Kit_26.5_build_25F71.dmg
+          echo "90ed319cd1ba6e23d1eefcee89fa1b10743f4cf60b85208ae52aa9f45543c7aa  kdk.dmg" | shasum -a 256 -c
+          m=$RUNNER_TEMP/kdkmnt
+          hdiutil attach kdk.dmg -nobrowse -readonly -mountpoint "$m"
+          sudo installer -pkg "$(ls "$m"/*.pkg | head -1)" -target /
+          hdiutil detach "$m" || true
+          rm kdk.dmg
+          test -d /Library/Developer/KDKs/KDK_26.5_25F71.kdk
+          echo "KDKROOT=/Library/Developer/KDKs/KDK_26.5_25F71.kdk" >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Jadro
+        run: |
+          cd scion
+          OS_PROFILE=ios-27 make kernel JOBS=3
+          ls -l hakios-kernel
+
+      - name: Loader
+        run: |
+          cd scion
+          python3 tools/hakios-device.py sync starlte
+          tools/ios27/s9/build-loader.sh
+
+      - name: Overlay (bez tapet, te powstaja na Twoim Macu)
+        run: |
+          mkdir -p dummy && : > dummy/os.dmg
+          cd scion
+          STEPS=123 tools/ios27/s9/build-overlay.sh "$GITHUB_WORKSPACE/dummy" "$GITHUB_WORKSPACE/overlay"
+
+      - name: Menedzer pakietow (Zebra)
+        run: |
+          cd scion
+          tools/ios27/sileo/prepare.sh
+
+      - name: Paczka
+        run: |
+          o=$GITHUB_WORKSPACE/out
+          mkdir -p "$o/xnuloader/sboot/out"
+          cp scion/hakios-kernel "$o/"
+          cp scion/xnuloader/sboot/out/xnu_boot.Image "$o/xnuloader/sboot/out/"
+          cp -pR overlay "$o/overlay"
+          cp -pR scion/jb "$o/jb"
+          cp s9tool "$o/"
+          echo "$SCION_COMMIT" > "$o/COMMIT"
+          tar -czpf s9-build.tar.gz -C "$o" .
+          ls -lh s9-build.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s9-build
+          path: s9-build.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logi
+          path: scion/build/**/*.log
